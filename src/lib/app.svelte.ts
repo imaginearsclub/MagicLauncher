@@ -328,7 +328,7 @@ class AppState {
         step: "error",
         signIn,
         message: signIn
-          ? "Sign in to the launcher first, then click Verify on the website again."
+          ? "Sign in to the launcher first, then open the same link again. It still works until it expires."
           : message,
       };
     }

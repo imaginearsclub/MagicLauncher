@@ -194,9 +194,12 @@ export const api = {
   installUpdate: () => invoke<void>("install_update"),
   /** The `imaginears://` action waiting for the UI (taken once), or null. */
   takeDeepLink: () => invoke<DeepLinkAction | null>("take_deep_link"),
-  /** Who an `imaginears://link/<token>` link would link. Changes nothing. */
+  /** The prompt for an `imaginears://link/<token>` link (link or recovery). Changes nothing. */
   linkPrompt: (token: string) => invoke<LinkPrompt>("link_prompt", { token }),
-  /** After the player confirmed: verify the account with Mojang and link it. Resolves to the name. */
+  /**
+   * After the player confirmed: prove the account with Mojang. A link links it; recovery only
+   * proves it and changes nothing. Resolves to the Minecraft name.
+   */
   linkConfirm: (token: string, minecraftUuid: string, purpose: LinkPrompt["purpose"]) =>
     invoke<string>("link_confirm", { token, minecraftUuid, purpose }),
 };

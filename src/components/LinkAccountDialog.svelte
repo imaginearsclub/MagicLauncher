@@ -30,15 +30,15 @@
       {:else if (d.step === "confirm" || d.step === "linking") && recovery}
         <h2 id="link-title">Prove you own this account?</h2>
         <dl class="link-names">
-          <dt>Minecraft account</dt>
+          <dt>Signed in as</dt>
           <dd><strong>{d.prompt.minecraft_name}</strong></dd>
           <dt>Website account</dt>
           <dd><strong>{d.prompt.website_account}</strong></dd>
         </dl>
         <p>
-          Imaginears Club staff asked you to prove that you own <strong>{d.prompt.minecraft_name}</strong>, the
-          Minecraft account linked to that website account, so they can help you get back into it. Nothing is
-          linked or changed.
+          Imaginears Club staff asked you to prove that you own the Minecraft account linked to that website account,
+          so they can help you get back into it. This only works if <strong>{d.prompt.minecraft_name}</strong> is that
+          account. Nothing is linked or changed.
         </p>
         <p class="muted small">
           Only continue if Imaginears Club staff sent you this link, for example in your support ticket. Your

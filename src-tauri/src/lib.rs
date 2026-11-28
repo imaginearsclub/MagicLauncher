@@ -88,8 +88,9 @@ fn handle_links(app: &AppHandle, urls: &[tauri::Url]) {
     let _ = app.emit("deep-link", ());
 }
 
-/// What the "link your account" prompt shows: the website account the link belongs to and
-/// the Minecraft account that would be linked.
+/// What the link prompt shows: the website account the link belongs to and the signed-in
+/// Minecraft account. For a link, that account would be linked; for recovery it's the account
+/// the player is about to prove, and the website checks it matches the one already linked.
 #[derive(Serialize)]
 struct LinkPrompt {
     website_account: String,
@@ -115,9 +116,10 @@ async fn link_prompt(state: State<'_, AppState>, token: String) -> Result<LinkPr
     })
 }
 
-/// The player confirmed the prompt: prove the account to the website and link it.
-/// `minecraft_uuid` is the account the prompt showed; if the active account changed since
-/// (e.g. a switch finished in between), nothing is linked. Returns the linked Minecraft name.
+/// The player confirmed the prompt: prove the signed-in account to the website. For a link the
+/// website links it; for recovery it only checks it against the account already linked and
+/// changes nothing. `minecraft_uuid` is the account the prompt showed; if the active account
+/// changed since (e.g. a switch finished in between), nothing is sent. Returns the Minecraft name.
 #[tauri::command]
 async fn link_confirm(
     state: State<'_, AppState>,

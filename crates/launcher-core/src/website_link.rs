@@ -203,9 +203,17 @@ async fn session_join(session: &Session, server_id: &str) -> Result<()> {
     }
 }
 
-/// The website may already have linked the account when its reply is lost, and the token is
-/// used up by then, so a retry would only report it as expired.
-const REPLY_LOST: &str = "Couldn't hear back from the website. Check Profile > Connections on the      website: if your account shows Verified, you're done. Otherwise start again there.";
+/// What to tell the player when the website's reply is lost. The website may already have
+/// finished, and the token is used up by then, so a retry would only report it as expired.
+/// For a link, the account showing Verified on the website settles it. For recovery the account
+/// was already Verified before, so that proves nothing: the player checks the page that sent
+/// them here, or asks staff.
+fn reply_lost(purpose: Purpose) -> Error {
+    Error::other(match purpose {
+        Purpose::Link => "Couldn't hear back from the website. Check Profile > Connections on the website: if your account shows Verified, you're done. Otherwise start again there.",
+        Purpose::Recovery => "Couldn't hear back from the website, so it isn't known whether your proof went through. Check the website page that sent you here, or ask staff in your ticket. If it didn't, ask for a new link.",
+    })
+}
 
 /// Proves ownership of the signed-in account to the website: links it, or for `Recovery` only
 /// proves it. Uses the token up. Call only after the player confirmed the prompt.
@@ -218,9 +226,9 @@ pub async fn link(session: &Session, token: &str, purpose: Purpose) -> Result<St
         .json(&json!({ "token": token, "username": session.profile.name }))
         .send()
         .await
-        .map_err(|_| Error::other(REPLY_LOST))?;
+        .map_err(|_| reply_lost(purpose))?;
     let status = res.status().as_u16();
-    let body = res.text().await.map_err(|_| Error::other(REPLY_LOST))?;
+    let body = res.text().await.map_err(|_| reply_lost(purpose))?;
     linked_name_from_reply(status, &body, purpose)
 }
 
@@ -324,5 +332,16 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(link.contains("Mojang couldn't confirm"));
+    }
+
+    #[test]
+    fn lost_reply_never_implies_a_recovery_succeeded() {
+        let recovery = reply_lost(Purpose::Recovery).to_string();
+        assert!(!recovery.contains("Verified"));
+        assert!(recovery.contains("ask staff"));
+
+        let link = reply_lost(Purpose::Link).to_string();
+        assert!(link.contains("Verified, you're done"));
+        assert!(!link.contains("  "), "no stray spaces: {link}");
     }
 }
