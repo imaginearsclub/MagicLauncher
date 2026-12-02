@@ -46,6 +46,9 @@ fn running_channel() -> Channel {
         .unwrap_or_default()
 }
 
+/// How long a fetched allowlist is reused in memory before checking CloudFront again.
+const ALLOWLIST_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// The signed-in account's UUID, from the Rust session (never from the UI).
 async fn signed_in_uuid(state: &AppState) -> Option<String> {
     state
@@ -56,10 +59,24 @@ async fn signed_in_uuid(state: &AppState) -> Option<String> {
         .map(|s| s.profile.uuid.clone())
 }
 
+async fn current_allowlist(state: &AppState) -> Option<allowlist::Allowlist> {
+    let mut cache = state.allowlist_cache.lock().await;
+    if let Some((fetched_at, list)) = cache.as_ref() {
+        if fetched_at.elapsed() < ALLOWLIST_TTL {
+            return list.clone();
+        }
+    }
+    let fresh = allowlist::current(&state.client, &state.paths).await;
+    *cache = Some((std::time::Instant::now(), fresh.clone()));
+    fresh
+}
+
 pub async fn status(state: &AppState) -> ChannelStatus {
     let selected = Settings::load(&state.paths.settings()).channel;
     let alpha_allowed = match signed_in_uuid(state).await {
-        Some(uuid) => allowlist::alpha_allowed(&state.client, &state.paths, &uuid).await,
+        Some(uuid) => current_allowlist(state)
+            .await
+            .is_some_and(|l| l.allows_now(&uuid)),
         None => false,
     };
     ChannelStatus {

@@ -18,11 +18,23 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::Mutex;
 
+type AllowlistCache = Option<(
+    std::time::Instant,
+    Option<launcher_core::allowlist::Allowlist>,
+)>;
+
 struct AppState {
     client: reqwest::Client,
     paths: Paths,
     session: Mutex<Option<Session>>,
+    /// True while installing, updating, repairing, or launching.
     busy: AtomicBool,
+    /// True while a Minecraft process spawned by this launcher is still running.
+    game_running: AtomicBool,
+    /// Cached Alpha allowlist so back-to-back commands don't re-fetch CloudFront.
+    allowlist_cache: Mutex<AllowlistCache>,
+    /// Cancels an in-flight Microsoft device-code poll if the player clicks Cancel.
+    login_cancel: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     /// Found by `check_update`, consumed by `install_update`.
     pending_update: Mutex<Option<tauri_plugin_updater::Update>>,
     /// Scrubbed log of the last crash, for "Copy log" / "Share link".
@@ -39,7 +51,26 @@ struct AppState {
     link_during_launch: AtomicBool,
 }
 
+/// Clears `AppState::busy` automatically when dropped, even on early returns.
+struct BusyGuard<'a>(&'a AtomicBool);
+
+impl<'a> BusyGuard<'a> {
+    fn acquire(flag: &'a AtomicBool) -> Option<Self> {
+        (!flag.swap(true, Ordering::SeqCst)).then_some(Self(flag))
+    }
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 impl AppState {
+    fn is_active(&self) -> bool {
+        self.busy.load(Ordering::SeqCst) || self.game_running.load(Ordering::SeqCst)
+    }
+
     /// Update Discord Rich Presence, respecting the player's setting.
     fn presence(&self, p: discord::Presence) {
         if Settings::load(&self.paths.settings()).discord_presence {
@@ -223,14 +254,43 @@ async fn account(state: State<'_, AppState>) -> Result<Option<Profile>> {
 #[tauri::command]
 async fn login_start(app: AppHandle, state: State<'_, AppState>) -> Result<DeviceCode> {
     let dc = auth::start_device_code(&state.client).await?;
+    let (tx, _rx) = tokio::sync::watch::channel(false);
+    if let Some(prev) = state
+        .login_cancel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(tx)
+    {
+        let _ = prev.send(true);
+    }
     let _ = app.opener().open_url(&dc.verification_uri, None::<&str>);
     Ok(dc)
+}
+
+/// Cancel an in-progress Microsoft device-code sign-in.
+#[tauri::command]
+fn login_cancel(state: State<'_, AppState>) {
+    if let Some(tx) = state
+        .login_cancel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        let _ = tx.send(true);
+    }
 }
 
 /// Sign in (or add) an account; it becomes the active one.
 #[tauri::command]
 async fn login_finish(state: State<'_, AppState>, code: DeviceCode) -> Result<Profile> {
-    let s = auth::finish_device_code(&state.client, &code).await?;
+    let cancel = state
+        .login_cancel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(tokio::sync::watch::Sender::subscribe)
+        .unwrap_or_else(|| tokio::sync::watch::channel(false).1);
+    let s = auth::finish_device_code_cancellable(&state.client, &code, cancel).await?;
     let p = s.profile.clone();
     let mut accounts = auth::Accounts::load(&state.paths.accounts());
     accounts.upsert_active(p.clone());
@@ -248,6 +308,9 @@ fn accounts(state: State<'_, AppState>) -> auth::Accounts {
 /// Make another signed-in account active (silent sign-in with its saved login).
 #[tauri::command]
 async fn switch_account(state: State<'_, AppState>, uuid: String) -> Result<Profile> {
+    if state.game_running.load(Ordering::SeqCst) {
+        return Err(Error::other("close Minecraft before switching accounts"));
+    }
     if state.busy.load(Ordering::SeqCst) {
         return Err(Error::other(
             "wait until the launcher is done before switching accounts",
@@ -361,8 +424,10 @@ fn get_settings(state: State<'_, AppState>) -> Settings {
 #[tauri::command]
 fn save_settings(state: State<'_, AppState>, settings: Settings) -> Result<()> {
     settings.save(&state.paths.settings())?;
-    // Apply the Discord toggle right away (the game, if running, updates it on exit).
-    if !state.busy.load(Ordering::SeqCst) {
+    // Apply the Discord toggle right away without clobbering "Playing" while the game runs.
+    if !settings.discord_presence {
+        state.discord.set(discord::Presence::Clear);
+    } else if !state.is_active() {
         state.presence(discord::Presence::Launcher);
     }
     Ok(())
@@ -448,12 +513,15 @@ async fn open_logs_folder(app: AppHandle, state: State<'_, AppState>) -> Result<
 }
 
 /// Background pre-download: install/update everything for the current channel without
-/// starting the game, so the next Play is instant. Skipped (Ok(None)) when busy.
+/// starting the game, so the next Play is instant. Skipped (Ok(None)) when busy or playing.
 #[tauri::command]
 async fn prepare_update(app: AppHandle, state: State<'_, AppState>) -> Result<Option<String>> {
-    if state.busy.swap(true, Ordering::SeqCst) {
+    if state.game_running.load(Ordering::SeqCst) {
         return Ok(None);
     }
+    let Some(_guard) = BusyGuard::acquire(&state.busy) else {
+        return Ok(None);
+    };
     let emitter = app.clone();
     let progress: ProgressFn = Arc::new(move |p: Progress| {
         let _ = emitter.emit("progress", p);
@@ -472,7 +540,7 @@ async fn prepare_update(app: AppHandle, state: State<'_, AppState>) -> Result<Op
     )
     .await
     .map(|p| Some(p.pack_version));
-    state.busy.store(false, Ordering::SeqCst);
+    drop(_guard);
     track_result(&state, "predownload_finished", &result, started, channel);
     result
 }
@@ -480,11 +548,14 @@ async fn prepare_update(app: AppHandle, state: State<'_, AppState>) -> Result<Op
 /// Settings → Repair game files: re-verify and fix the install for the current channel.
 #[tauri::command]
 async fn repair(app: AppHandle, state: State<'_, AppState>) -> Result<String> {
-    if state.busy.swap(true, Ordering::SeqCst) {
+    if state.game_running.load(Ordering::SeqCst) {
+        return Err(Error::other("close Minecraft before repairing game files"));
+    }
+    let Some(_guard) = BusyGuard::acquire(&state.busy) else {
         return Err(Error::other(
             "the launcher is busy; try again when it's done",
         ));
-    }
+    };
     let emitter = app.clone();
     let progress: ProgressFn = Arc::new(move |p: Progress| {
         let _ = emitter.emit("progress", p);
@@ -501,7 +572,7 @@ async fn repair(app: AppHandle, state: State<'_, AppState>) -> Result<String> {
         &progress,
     )
     .await;
-    state.busy.store(false, Ordering::SeqCst);
+    drop(_guard);
     track_result(&state, "repair_finished", &result, repair_started, channel);
     result
 }
@@ -572,9 +643,12 @@ async fn play_offline(
 }
 
 async fn run_pipeline(app: &AppHandle, state: &AppState, session: &Session) -> Result<String> {
-    if state.busy.swap(true, Ordering::SeqCst) {
-        return Err(Error::other("already launching"));
+    if state.game_running.load(Ordering::SeqCst) {
+        return Err(Error::other("Minecraft is already running"));
     }
+    let Some(_guard) = BusyGuard::acquire(&state.busy) else {
+        return Err(Error::other("already launching"));
+    };
     state.link_during_launch.store(false, Ordering::SeqCst);
     let emitter = app.clone();
     let progress: ProgressFn = Arc::new(move |p: Progress| {
@@ -598,9 +672,11 @@ async fn run_pipeline(app: &AppHandle, state: &AppState, session: &Session) -> R
         &progress,
     )
     .await;
-    state.busy.store(false, Ordering::SeqCst);
     track_result(state, "play_finished", &result, play_started, channel);
     let mut launched = result?;
+    // Mark the game running before releasing `busy` so there is no gap in between.
+    state.game_running.store(true, Ordering::SeqCst);
+    drop(_guard);
     let pack_version = launched.pack_version.clone();
     // Discord: "Playing Imaginears Club · Pack x" with the server's player count.
     {
@@ -613,11 +689,14 @@ async fn run_pipeline(app: &AppHandle, state: &AppState, session: &Session) -> R
                 .await
                 .ok()
                 .map(|s| (s.online, s.max));
-            state.presence(discord::Presence::Playing {
-                pack_version,
-                online,
-                started,
-            });
+            // Only apply if the game hasn't already exited before the ping completed.
+            if state.game_running.load(Ordering::SeqCst) {
+                state.presence(discord::Presence::Playing {
+                    pack_version,
+                    online,
+                    started,
+                });
+            }
         });
     }
 
@@ -631,12 +710,13 @@ async fn run_pipeline(app: &AppHandle, state: &AppState, session: &Session) -> R
     let app = app.clone();
     std::thread::spawn(move || {
         let code = launched.child.wait().ok().and_then(|s| s.code());
+        let state = app.state::<AppState>();
+        state.game_running.store(false, Ordering::SeqCst);
         // Crash = non-zero exit or a crash report written during this run.
         let report = crash::new_crash_report(&game_dir, started);
         if code != Some(0) || report.is_some() {
             let text = crash::collect_log(&game_dir, report.as_deref());
             let info = crash::classify(&text, code, report);
-            let state = app.state::<AppState>();
             if let Ok(mut slot) = state.last_crash_log.lock() {
                 *slot = Some(crash::scrub(&text));
             }
@@ -651,7 +731,7 @@ async fn run_pipeline(app: &AppHandle, state: &AppState, session: &Session) -> R
             );
             let _ = app.emit("game-crashed", info);
         } else {
-            app.state::<AppState>().track(
+            state.track(
                 "game_session",
                 serde_json::json!({
                     "minutes": started.elapsed().map(|d| d.as_secs() / 60).unwrap_or(0),
@@ -659,8 +739,7 @@ async fn run_pipeline(app: &AppHandle, state: &AppState, session: &Session) -> R
                 }),
             );
         }
-        app.state::<AppState>()
-            .presence(discord::Presence::Launcher);
+        state.presence(discord::Presence::Launcher);
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.show();
             let _ = w.set_focus();
@@ -709,6 +788,9 @@ pub fn run() {
                 paths: Paths::new(root),
                 session: Mutex::new(None),
                 busy: AtomicBool::new(false),
+                game_running: AtomicBool::new(false),
+                allowlist_cache: Mutex::new(None),
+                login_cancel: std::sync::Mutex::new(None),
                 pending_update: Mutex::new(None),
                 last_crash_log: std::sync::Mutex::new(None),
                 pending_link: std::sync::Mutex::new(None),
@@ -769,6 +851,7 @@ fn handlers() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         app_info,
         account,
         login_start,
+        login_cancel,
         login_finish,
         logout,
         accounts,
@@ -803,6 +886,7 @@ fn handlers() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         app_info,
         account,
         login_start,
+        login_cancel,
         login_finish,
         logout,
         accounts,

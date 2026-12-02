@@ -95,24 +95,52 @@ pub async fn start_device_code(client: &reqwest::Client) -> Result<DeviceCode> {
 
 /// Poll until the player finishes signing in, then complete the Minecraft login.
 pub async fn finish_device_code(client: &reqwest::Client, dc: &DeviceCode) -> Result<Session> {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    finish_device_code_cancellable(client, dc, rx).await
+}
+
+/// Poll until the player finishes signing in, stopping immediately if `cancel` becomes `true`.
+pub async fn finish_device_code_cancellable(
+    client: &reqwest::Client,
+    dc: &DeviceCode,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+) -> Result<Session> {
     let deadline = now() + dc.expires_in;
     let mut interval = dc.interval.max(1);
     let tokens = loop {
-        tokio::time::sleep(Duration::from_secs(interval)).await;
+        if *cancel.borrow() {
+            return Err(Error::Auth("sign-in was cancelled".into()));
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(interval)) => {}
+            res = cancel.changed() => {
+                if res.is_ok() && *cancel.borrow() {
+                    return Err(Error::Auth("sign-in was cancelled".into()));
+                }
+            }
+        }
         if now() > deadline {
             return Err(Error::Auth(
                 "the sign-in code expired, please try again".into(),
             ));
         }
-        let resp = client
+        let req = client
             .post(MS_TOKEN)
             .form(&[
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
                 ("client_id", MS_CLIENT_ID),
                 ("device_code", dc.device_code.as_str()),
             ])
-            .send()
-            .await?;
+            .send();
+        let resp = tokio::select! {
+            r = req => r?,
+            res = cancel.changed() => {
+                if res.is_ok() && *cancel.borrow() {
+                    return Err(Error::Auth("sign-in was cancelled".into()));
+                }
+                continue;
+            }
+        };
         if resp.status().is_success() {
             break resp.json::<MsTokens>().await?;
         }
@@ -129,7 +157,13 @@ pub async fn finish_device_code(client: &reqwest::Client, dc: &DeviceCode) -> Re
             _ => return Err(Error::Auth(format!("{}: {}", e.error, e.error_description))),
         }
     };
+    if *cancel.borrow() {
+        return Err(Error::Auth("sign-in was cancelled".into()));
+    }
     let session = minecraft_login(client, &tokens.access_token).await?;
+    if *cancel.borrow() {
+        return Err(Error::Auth("sign-in was cancelled".into()));
+    }
     store_refresh_token(Some(&session.profile.uuid), &tokens.refresh_token)?;
     Ok(session)
 }
@@ -337,8 +371,7 @@ impl Accounts {
     }
 
     pub fn save(&self, path: &std::path::Path) -> Result<()> {
-        std::fs::write(path, serde_json::to_vec_pretty(self)?)?;
-        Ok(())
+        crate::paths::write_atomic(path, &serde_json::to_vec_pretty(self)?)
     }
 
     /// Add or update an account (e.g. a renamed player) and make it active.
@@ -427,5 +460,28 @@ mod refresh_tests {
             Some(&err("temporarily_unavailable"))
         ));
         assert!(!refresh_token_is_dead(StatusCode::BAD_REQUEST, None));
+    }
+
+    #[tokio::test]
+    async fn device_code_polling_stops_when_cancelled() {
+        let client = crate::http_client();
+        let dc = DeviceCode {
+            user_code: "ABCD-1234".into(),
+            device_code: "dev".into(),
+            verification_uri: "https://example.invalid".into(),
+            expires_in: 600,
+            interval: 60,
+            message: String::new(),
+        };
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send(true);
+        });
+        let err = finish_device_code_cancellable(&client, &dc, rx)
+            .await
+            .unwrap_err();
+        cancel_task.await.unwrap();
+        assert!(err.to_string().contains("cancelled"), "{err}");
     }
 }

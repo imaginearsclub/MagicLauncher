@@ -63,6 +63,26 @@ impl Paths {
     }
 }
 
+/// Write `bytes` to `path` via a sibling `.part` file + rename so a crash or power loss
+/// mid-write never leaves a half-written JSON file behind.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> crate::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".part");
+    let tmp = path.with_file_name(name);
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 /// Join a relative path from an untrusted manifest onto `base`, rejecting
 /// absolute paths, `..`, drive prefixes and anything else that could escape.
 pub fn safe_join(base: &Path, rel: &str) -> crate::Result<PathBuf> {
@@ -99,5 +119,16 @@ mod tests {
         for bad in ["../x", "mods/../../x", "/etc/passwd", "C:/x", "a\\b", ""] {
             assert!(safe_join(base, bad).is_err(), "{bad} should be rejected");
         }
+    }
+
+    #[test]
+    fn write_atomic_creates_and_replaces_without_leaving_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("sub").join("settings.json");
+        write_atomic(&target, b"{\"a\":1}").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"a\":1}");
+        write_atomic(&target, b"{\"a\":2}").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"a\":2}");
+        assert!(!target.with_file_name("settings.json.part").exists());
     }
 }

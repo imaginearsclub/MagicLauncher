@@ -71,6 +71,10 @@ impl Allowlist {
             .iter()
             .any(|m| normalize_uuid(&m.uuid) == want && m.expires_at.is_none_or(|exp| now < exp))
     }
+
+    pub fn allows_now(&self, uuid: &str) -> bool {
+        self.allows(uuid, now())
+    }
 }
 
 fn b64(s: &str) -> Result<String> {
