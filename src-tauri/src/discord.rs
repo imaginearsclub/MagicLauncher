@@ -8,6 +8,7 @@ use discord_rich_presence::{DiscordIpc, DiscordIpcClient};
 use launcher_core::config;
 use std::sync::mpsc::{channel, Sender};
 
+#[derive(Clone)]
 pub enum Presence {
     Launcher,
     Playing {

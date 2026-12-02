@@ -46,8 +46,9 @@ fn running_channel() -> Channel {
         .unwrap_or_default()
 }
 
-/// How long a fetched allowlist is reused in memory before checking CloudFront again.
-const ALLOWLIST_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long a verified allowlist is reused in memory before checking CloudFront again.
+/// Short enough that revocations take effect quickly while still coalescing startup bursts.
+const ALLOWLIST_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The signed-in account's UUID, from the Rust session (never from the UI).
 async fn signed_in_uuid(state: &AppState) -> Option<String> {
@@ -63,11 +64,17 @@ async fn current_allowlist(state: &AppState) -> Option<allowlist::Allowlist> {
     let mut cache = state.allowlist_cache.lock().await;
     if let Some((fetched_at, list)) = cache.as_ref() {
         if fetched_at.elapsed() < ALLOWLIST_TTL {
-            return list.clone();
+            return Some(list.clone());
         }
     }
     let fresh = allowlist::current(&state.client, &state.paths).await;
-    *cache = Some((std::time::Instant::now(), fresh.clone()));
+    // Only cache a verified list; failed/missing lookups retry on the next check so a
+    // recovered endpoint or newly published list takes effect immediately.
+    if let Some(list) = &fresh {
+        *cache = Some((std::time::Instant::now(), list.clone()));
+    } else {
+        *cache = None;
+    }
     fresh
 }
 

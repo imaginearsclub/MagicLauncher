@@ -102,16 +102,15 @@ fn after(text: &str, marker: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
-/// Pull a Fabric mod id from patterns like `Mod 'Fabric API' (fabric-api)`.
+/// Pull a Fabric mod id from patterns like `Mod 'Fabric API' (fabric-api)` or
+/// `Mod 'YUNG's API' (yungsapi)` (display names can contain unescaped apostrophes).
 fn fabric_paren_mod_id(text: &str) -> Option<String> {
     let mut rest = text;
     while let Some(start) = rest.find("Mod '") {
         rest = &rest[start + "Mod '".len()..];
-        let Some(end_quote) = rest.find('\'') else {
-            break;
-        };
-        let after_quote = &rest[end_quote + 1..];
-        if let Some(after_paren) = after_quote.strip_prefix(" (") {
+        let line = rest.split('\n').next().unwrap_or(rest);
+        if let Some(delim) = line.find("' (") {
+            let after_paren = &line[delim + "' (".len()..];
             if let Some(close) = after_paren.find(')') {
                 let id = after_paren[..close].trim();
                 if !id.is_empty() && !id.chars().any(char::is_whitespace) {
@@ -334,6 +333,12 @@ mod tests {
         let info = classify(fabric_dep, Some(1), None);
         assert_eq!(info.cause, Cause::MissingDependency);
         assert_eq!(info.culprit.as_deref(), Some("iris"));
+
+        // Fabric mod display names can contain unescaped apostrophes
+        let fabric_apos = "Incompatible mod set!\n\t- Mod 'YUNG's API' (yungsapi) 1.0 requires version 2 or later of fabric-api, which is missing!";
+        let info = classify(fabric_apos, Some(1), None);
+        assert_eq!(info.cause, Cause::MissingDependency);
+        assert_eq!(info.culprit.as_deref(), Some("yungsapi"));
 
         // Fabric install suggestion without Mod '...' (...)
         let fabric_install =

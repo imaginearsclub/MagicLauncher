@@ -160,7 +160,15 @@ pub async fn finish_device_code_cancellable(
     if *cancel.borrow() {
         return Err(Error::Auth("sign-in was cancelled".into()));
     }
-    let session = minecraft_login(client, &tokens.access_token).await?;
+    let session = tokio::select! {
+        res = minecraft_login(client, &tokens.access_token) => res?,
+        res = cancel.changed() => {
+            if res.is_ok() && *cancel.borrow() {
+                return Err(Error::Auth("sign-in was cancelled".into()));
+            }
+            minecraft_login(client, &tokens.access_token).await?
+        }
+    };
     if *cancel.borrow() {
         return Err(Error::Auth("sign-in was cancelled".into()));
     }

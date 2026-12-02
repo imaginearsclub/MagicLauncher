@@ -229,35 +229,107 @@ pub async fn download_all(
     results.into_iter().collect()
 }
 
-/// `dir/name.ext` -> `dir/name.ext.part`.
+/// `dir/name.ext` -> `dir/name.ext.<pid>.<seq>.part`.
 fn part_path(dest: &std::path::Path) -> std::path::PathBuf {
-    let mut name = dest.file_name().unwrap_or_default().to_os_string();
-    name.push(".part");
-    dest.with_file_name(name)
+    crate::paths::unique_part_path(dest)
 }
 
 #[cfg(test)]
 mod part_tests {
+    use super::*;
     use reqwest::StatusCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
-    fn temp_names_keep_the_extension() {
-        let a = super::part_path(std::path::Path::new("config/example.json"));
-        let b = super::part_path(std::path::Path::new("config/example.toml"));
+    fn temp_names_keep_the_extension_and_are_unique() {
+        let a = part_path(std::path::Path::new("config/example.json"));
+        let b = part_path(std::path::Path::new("config/example.toml"));
+        let a2 = part_path(std::path::Path::new("config/example.json"));
         assert_ne!(a, b);
-        assert_eq!(a, std::path::Path::new("config/example.json.part"));
+        assert_ne!(a, a2);
+        assert!(a.to_string_lossy().contains("example.json."));
+        assert!(a.to_string_lossy().ends_with(".part"));
     }
 
     #[test]
     fn only_transient_http_statuses_retry() {
-        assert!(!super::should_retry_status(StatusCode::NOT_FOUND));
-        assert!(!super::should_retry_status(StatusCode::FORBIDDEN));
-        assert!(!super::should_retry_status(StatusCode::BAD_REQUEST));
-        assert!(super::should_retry_status(StatusCode::REQUEST_TIMEOUT));
-        assert!(super::should_retry_status(StatusCode::TOO_MANY_REQUESTS));
-        assert!(super::should_retry_status(
-            StatusCode::INTERNAL_SERVER_ERROR
-        ));
-        assert!(super::should_retry_status(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(!should_retry_status(StatusCode::NOT_FOUND));
+        assert!(!should_retry_status(StatusCode::FORBIDDEN));
+        assert!(!should_retry_status(StatusCode::BAD_REQUEST));
+        assert!(should_retry_status(StatusCode::REQUEST_TIMEOUT));
+        assert!(should_retry_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(should_retry_status(StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(should_retry_status(StatusCode::SERVICE_UNAVAILABLE));
+    }
+
+    async fn serve_responses(responses: Vec<&'static str>) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        tokio::spawn(async move {
+            for resp in responses {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/item"), hits)
+    }
+
+    #[tokio::test]
+    async fn permanent_404_does_not_retry() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (url, hits) = serve_responses(vec![
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        ])
+        .await;
+        assert!(fetch_bytes(&client, &url).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (url2, hits2) = serve_responses(vec![
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        ])
+        .await;
+        let dest = dir.path().join("missing.jar");
+        let job = Download {
+            url: url2,
+            dest: dest.clone(),
+            sha1: None,
+        };
+        assert!(download_one(&client, &job).await.is_err());
+        assert_eq!(hits2.load(Ordering::SeqCst), 1);
+        assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn transient_503_retries_and_verifies_hash() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = b"hello world";
+        let (url, hits) = serve_responses(vec![
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world",
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("mod.jar");
+        let job = Download {
+            url,
+            dest: dest.clone(),
+            sha1: Some(sha1_hex(body)),
+        };
+        download_one(&client, &job).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
     }
 }
