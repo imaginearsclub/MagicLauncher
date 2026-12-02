@@ -46,6 +46,10 @@ fn running_channel() -> Channel {
         .unwrap_or_default()
 }
 
+/// How long a verified allowlist is reused in memory before checking CloudFront again.
+/// Short enough that revocations take effect quickly while still coalescing startup bursts.
+const ALLOWLIST_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The signed-in account's UUID, from the Rust session (never from the UI).
 async fn signed_in_uuid(state: &AppState) -> Option<String> {
     state
@@ -56,10 +60,32 @@ async fn signed_in_uuid(state: &AppState) -> Option<String> {
         .map(|s| s.profile.uuid.clone())
 }
 
+async fn current_allowlist(state: &AppState) -> Option<allowlist::Allowlist> {
+    let mut cache = state.allowlist_cache.lock().await;
+    if let Some((fetched_at, list)) = cache.as_ref() {
+        if fetched_at.elapsed() < ALLOWLIST_TTL {
+            return Some(list.clone());
+        }
+    }
+    let (list, fresh) = allowlist::fetch_current(&state.client, &state.paths).await;
+    // Only cache a fresh verified network fetch; disk fallbacks and failed lookups stay
+    // retryable on the next check so a recovered endpoint takes effect immediately.
+    if fresh {
+        if let Some(l) = &list {
+            *cache = Some((std::time::Instant::now(), l.clone()));
+        }
+    } else {
+        *cache = None;
+    }
+    list
+}
+
 pub async fn status(state: &AppState) -> ChannelStatus {
     let selected = Settings::load(&state.paths.settings()).channel;
     let alpha_allowed = match signed_in_uuid(state).await {
-        Some(uuid) => allowlist::alpha_allowed(&state.client, &state.paths, &uuid).await,
+        Some(uuid) => current_allowlist(state)
+            .await
+            .is_some_and(|l| l.allows_now(&uuid)),
         None => false,
     };
     ChannelStatus {

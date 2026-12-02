@@ -96,6 +96,8 @@ class AppState {
   linkDialog = $state<LinkDialog | null>(null);
   /** Bumped when a link starts or the dialog closes; results of older requests are dropped. */
   private linkRequest = 0;
+  /** Bumped when a sign-in starts or is cancelled; stale results are ignored. */
+  private loginRequest = 0;
   offlineName = $state("Dev");
 
   percent = $derived(
@@ -244,16 +246,32 @@ class AppState {
   // ---- accounts ----
 
   async signIn() {
+    const request = ++this.loginRequest;
     this.error = null;
     try {
-      this.code = await api.loginStart();
-      this.profile = await api.loginFinish(this.code);
+      const code = await api.loginStart();
+      if (request !== this.loginRequest) return;
+      this.code = code;
+      const profile = await api.loginFinish(code);
+      if (request !== this.loginRequest) return;
+      this.profile = profile;
       await this.afterAccountChange();
     } catch (e) {
-      this.error = String(e);
+      if (request === this.loginRequest) {
+        this.error = String(e);
+      }
     } finally {
-      this.code = null;
+      if (request === this.loginRequest) {
+        this.code = null;
+      }
     }
+  }
+
+  /** Cancel an in-progress Microsoft device-code sign-in. */
+  cancelSignIn() {
+    this.loginRequest++;
+    this.code = null;
+    void api.loginCancel().catch(() => {});
   }
 
   /** Sign out of the active account; another saved account (if any) takes over. */

@@ -161,6 +161,7 @@ export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   account: () => invoke<Profile | null>("account"),
   loginStart: () => invoke<DeviceCode>("login_start"),
+  loginCancel: () => invoke<void>("login_cancel"),
   loginFinish: (code: DeviceCode) => invoke<Profile>("login_finish", { code }),
   logout: () => invoke<void>("logout"),
   accounts: () => invoke<Accounts>("accounts"),

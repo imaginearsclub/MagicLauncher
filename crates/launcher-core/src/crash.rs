@@ -102,6 +102,26 @@ fn after(text: &str, marker: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
+/// Pull a Fabric mod id from patterns like `Mod 'Fabric API' (fabric-api)` or
+/// `Mod 'YUNG's API' (yungsapi)` (display names can contain unescaped apostrophes).
+fn fabric_paren_mod_id(text: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(start) = rest.find("Mod '") {
+        rest = &rest[start + "Mod '".len()..];
+        let line = rest.split('\n').next().unwrap_or(rest);
+        if let Some(delim) = line.find("' (") {
+            let after_paren = &line[delim + "' (".len()..];
+            if let Some(close) = after_paren.find(')') {
+                let id = after_paren[..close].trim();
+                if !id.is_empty() && !id.chars().any(char::is_whitespace) {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Classify a crash from its log text.
 pub fn classify(text: &str, exit_code: Option<i32>, crash_report: Option<PathBuf>) -> CrashInfo {
     let has = |s: &str| text.contains(s);
@@ -112,23 +132,39 @@ pub fn classify(text: &str, exit_code: Option<i32>, crash_report: Option<PathBuf
         || has("Initial heap size set to a larger value")
     {
         (Cause::MemorySetting, None)
-    } else if has("Missing or unsupported mandatory dependencies") {
+    } else if has("Incompatible mod set!")
+        || has("Unmet dependency listing:")
+        || has("Some of your mods are incompatible with the game or each other!")
+        || has("Missing or unsupported mandatory dependencies")
+    {
         (
             Cause::MissingDependency,
-            after(text, "Mod ID:").or_else(|| after(text, "requires")),
+            fabric_paren_mod_id(text)
+                .or_else(|| after(text, "Install "))
+                .or_else(|| after(text, "Mod ID:"))
+                .or_else(|| after(text, "requires")),
         )
     } else if has("UnsupportedClassVersionError")
         || has("has been compiled by a more recent version of the Java Runtime")
     {
         (Cause::JavaVersion, None)
-    } else if has("ModLoadingException")
+    } else if has("Could not execute entrypoint stage")
+        || has("MixinApplyError")
+        || has("InvalidMixinException")
+        || has("Mixin transformation of")
+        || has("ModResolutionException")
+        || has("ModLoadingException")
         || has("Mod loading has failed")
         || has("Failed to load mod")
         || has("encountered an error during the")
     {
         (
             Cause::ModLoading,
-            after(text, "Mod ID:")
+            after(text, "provided by ")
+                .or_else(|| after(text, "for mod "))
+                .or_else(|| after(text, "from mod "))
+                .or_else(|| fabric_paren_mod_id(text))
+                .or_else(|| after(text, "Mod ID:"))
                 .or_else(|| after(text, "Mod File:"))
                 .or_else(|| after(text, "Failed to load mod")),
         )
@@ -274,15 +310,48 @@ mod tests {
 
     #[test]
     fn finds_the_mod() {
-        let t = "net.neoforged.fml.ModLoadingException: Mod loading has failed\n\tMod File: /x/mods/foo-1.2.jar\n\tMod ID: 'foo', Requested by: 'bar'";
-        let info = classify(t, Some(1), None);
+        // Fabric entrypoint failure
+        let fabric_entry = "java.lang.RuntimeException: Could not execute entrypoint stage 'client' due to errors, provided by 'iris' at 'net.irisshaders.iris.Iris'!";
+        let info = classify(fabric_entry, Some(1), None);
+        assert_eq!(info.cause, Cause::ModLoading);
+        assert_eq!(info.culprit.as_deref(), Some("iris"));
+
+        // Fabric mixin failure
+        let fabric_mixin = "org.spongepowered.asm.mixin.transformer.throwables.MixinTransformerError: Mixin apply for mod sodium failed";
+        let info = classify(
+            &format!(
+                "{fabric_mixin}\nCaused by: org.spongepowered.asm.mixin.throwables.MixinApplyError"
+            ),
+            Some(1),
+            None,
+        );
+        assert_eq!(info.cause, Cause::ModLoading);
+        assert_eq!(info.culprit.as_deref(), Some("sodium"));
+
+        // Fabric incompatible / missing dependency
+        let fabric_dep = "Incompatible mod set!\nnet.fabricmc.loader.impl.FormattedException: Some of your mods are incompatible with the game or each other!\n\t- Mod 'Iris' (iris) 1.11.7 requires version 0.9.2 of mod 'Sodium' (sodium), which is missing!";
+        let info = classify(fabric_dep, Some(1), None);
+        assert_eq!(info.cause, Cause::MissingDependency);
+        assert_eq!(info.culprit.as_deref(), Some("iris"));
+
+        // Fabric mod display names can contain unescaped apostrophes
+        let fabric_apos = "Incompatible mod set!\n\t- Mod 'YUNG's API' (yungsapi) 1.0 requires version 2 or later of fabric-api, which is missing!";
+        let info = classify(fabric_apos, Some(1), None);
+        assert_eq!(info.cause, Cause::MissingDependency);
+        assert_eq!(info.culprit.as_deref(), Some("yungsapi"));
+
+        // Fabric install suggestion without Mod '...' (...)
+        let fabric_install =
+            "Unmet dependency listing:\n\t- Install fabric-api, version 0.166.0 or later.";
+        let info = classify(fabric_install, Some(1), None);
+        assert_eq!(info.cause, Cause::MissingDependency);
+        assert_eq!(info.culprit.as_deref(), Some("fabric-api"));
+
+        // Generic mod-loading fallback
+        let generic = "Mod loading has failed\n\tMod File: /x/mods/foo-1.2.jar\n\tMod ID: 'foo', Requested by: 'bar'";
+        let info = classify(generic, Some(1), None);
         assert_eq!(info.cause, Cause::ModLoading);
         assert_eq!(info.culprit.as_deref(), Some("foo"));
-
-        let dep = "Missing or unsupported mandatory dependencies:\n\tMod ID: 'architectury', Requested by: 'waystones'";
-        let info = classify(dep, Some(1), None);
-        assert_eq!(info.cause, Cause::MissingDependency);
-        assert_eq!(info.culprit.as_deref(), Some("architectury"));
     }
 
     #[test]

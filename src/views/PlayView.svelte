@@ -56,9 +56,12 @@
         <div class="card signin">
           <p>Go to <strong class="selectable">{app.code.verification_uri}</strong> and enter this code:</p>
           <p class="code">{app.code.user_code}</p>
-          <button class="secondary" onclick={() => navigator.clipboard.writeText(app.code!.user_code)}>
-            <Icon name="copy" size={18} />Copy code
-          </button>
+          <div class="row center">
+            <button class="secondary" onclick={() => navigator.clipboard.writeText(app.code!.user_code)}>
+              <Icon name="copy" size={18} />Copy code
+            </button>
+            <button class="secondary" onclick={() => app.cancelSignIn()}>Cancel</button>
+          </div>
           <p class="muted">Waiting for you to finish signing in…</p>
         </div>
       {:else if !app.profile}

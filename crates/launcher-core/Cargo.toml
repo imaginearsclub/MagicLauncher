@@ -1,6 +1,6 @@
 [package]
 name = "launcher-core"
-description = "Platform-independent launcher logic: auth, game install, NeoForge, pack sync, launch."
+description = "Platform-independent launcher logic: auth, game install, Fabric, pack sync, launch."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

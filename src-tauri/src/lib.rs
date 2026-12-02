@@ -12,17 +12,35 @@ use launcher_core::paths::Paths;
 use launcher_core::progress::{Progress, ProgressFn};
 use launcher_core::{crash, maintenance, pipeline, status, website_link, Error, Result};
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::Mutex;
 
+type AllowlistCache = Option<(std::time::Instant, launcher_core::allowlist::Allowlist)>;
+
+#[derive(Default)]
+struct LoginState {
+    seq: u64,
+    cancel: Option<tokio::sync::watch::Sender<bool>>,
+}
+
 struct AppState {
     client: reqwest::Client,
     paths: Paths,
     session: Mutex<Option<Session>>,
+    /// True while installing, updating, repairing, switching accounts, or launching.
     busy: AtomicBool,
+    /// True while a Minecraft process spawned by this launcher is still running.
+    game_running: AtomicBool,
+    /// Monotonic counter identifying the current game process so a stale waiter cannot
+    /// overwrite a newer launch's state.
+    game_gen: AtomicU64,
+    /// Cached Alpha allowlist so back-to-back commands don't re-fetch CloudFront.
+    allowlist_cache: Mutex<AllowlistCache>,
+    /// Tracks the active Microsoft device-code sign-in and cancels it on request or overlap.
+    login: std::sync::Mutex<LoginState>,
     /// Found by `check_update`, consumed by `install_update`.
     pending_update: Mutex<Option<tauri_plugin_updater::Update>>,
     /// Scrubbed log of the last crash, for "Copy log" / "Share link".
@@ -30,6 +48,9 @@ struct AppState {
     /// Anonymous usage events (only sent with consent).
     usage: Arc<monitoring::Usage>,
     discord: discord::Discord,
+    /// The logical presence to show when Discord Rich Presence is enabled (so toggling it
+    /// off and back on while Minecraft is running restores "Playing").
+    active_presence: std::sync::Mutex<discord::Presence>,
     /// The last `imaginears://` action, until the UI takes it (it may not be loaded yet when
     /// the launcher was started by the link). Only the newest counts: actions are screens to
     /// show, so an older one is out of date once a newer link arrives.
@@ -39,9 +60,29 @@ struct AppState {
     link_during_launch: AtomicBool,
 }
 
+/// Clears `AppState::busy` automatically when dropped, even on early returns.
+struct BusyGuard<'a>(&'a AtomicBool);
+
+impl<'a> BusyGuard<'a> {
+    fn acquire(flag: &'a AtomicBool) -> Option<Self> {
+        (!flag.swap(true, Ordering::SeqCst)).then(|| Self(flag))
+    }
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 impl AppState {
-    /// Update Discord Rich Presence, respecting the player's setting.
+    /// Update Discord Rich Presence, respecting the player's setting and remembering the
+    /// logical presence so toggling the setting back on restores it.
     fn presence(&self, p: discord::Presence) {
+        *self
+            .active_presence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = p.clone();
         if Settings::load(&self.paths.settings()).discord_presence {
             self.discord.set(p);
         } else {
@@ -222,20 +263,65 @@ async fn account(state: State<'_, AppState>) -> Result<Option<Profile>> {
 
 #[tauri::command]
 async fn login_start(app: AppHandle, state: State<'_, AppState>) -> Result<DeviceCode> {
+    // Claim an attempt sequence number and cancel any prior sign-in *before* awaiting the
+    // network request so an older overlapping start can never cancel a newer one.
+    let my_seq = {
+        let mut login = state.login.lock().unwrap_or_else(|e| e.into_inner());
+        login.seq = login.seq.wrapping_add(1);
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        if let Some(prev) = login.cancel.replace(tx) {
+            prev.send_replace(true);
+        }
+        login.seq
+    };
     let dc = auth::start_device_code(&state.client).await?;
+    {
+        let login = state.login.lock().unwrap_or_else(|e| e.into_inner());
+        if login.seq != my_seq || login.cancel.as_ref().is_none_or(|tx| *tx.borrow()) {
+            return Err(Error::Auth("sign-in was cancelled".into()));
+        }
+    }
     let _ = app.opener().open_url(&dc.verification_uri, None::<&str>);
     Ok(dc)
+}
+
+/// Cancel an in-progress Microsoft device-code sign-in.
+#[tauri::command]
+fn login_cancel(state: State<'_, AppState>) {
+    let mut login = state.login.lock().unwrap_or_else(|e| e.into_inner());
+    login.seq = login.seq.wrapping_add(1);
+    if let Some(tx) = login.cancel.as_ref() {
+        // `send_replace` retains `true` even before `login_finish` subscribes.
+        tx.send_replace(true);
+    }
 }
 
 /// Sign in (or add) an account; it becomes the active one.
 #[tauri::command]
 async fn login_finish(state: State<'_, AppState>, code: DeviceCode) -> Result<Profile> {
-    let s = auth::finish_device_code(&state.client, &code).await?;
+    let (my_seq, cancel) = {
+        let login = state.login.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tx) = login.cancel.as_ref() else {
+            return Err(Error::Auth("sign-in was cancelled".into()));
+        };
+        (login.seq, tx.subscribe())
+    };
+    if *cancel.borrow() {
+        return Err(Error::Auth("sign-in was cancelled".into()));
+    }
+    let s = auth::finish_device_code_cancellable(&state.client, &code, cancel.clone()).await?;
+    let mut session_guard = state.session.lock().await;
+    {
+        let login = state.login.lock().unwrap_or_else(|e| e.into_inner());
+        if login.seq != my_seq || *cancel.borrow() {
+            return Err(Error::Auth("sign-in was cancelled".into()));
+        }
+    }
     let p = s.profile.clone();
     let mut accounts = auth::Accounts::load(&state.paths.accounts());
     accounts.upsert_active(p.clone());
     accounts.save(&state.paths.accounts())?;
-    *state.session.lock().await = Some(s);
+    *session_guard = Some(s);
     Ok(p)
 }
 
@@ -248,14 +334,18 @@ fn accounts(state: State<'_, AppState>) -> auth::Accounts {
 /// Make another signed-in account active (silent sign-in with its saved login).
 #[tauri::command]
 async fn switch_account(state: State<'_, AppState>, uuid: String) -> Result<Profile> {
-    if state.busy.load(Ordering::SeqCst) {
+    let Some(_guard) = BusyGuard::acquire(&state.busy) else {
         return Err(Error::other(
             "wait until the launcher is done before switching accounts",
         ));
+    };
+    if state.game_running.load(Ordering::SeqCst) {
+        return Err(Error::other("close Minecraft before switching accounts"));
     }
     let s = match auth::refresh(&state.client, Some(&uuid)).await {
         Ok(s) => s,
         Err(Error::NotSignedIn) => {
+            let _session_guard = state.session.lock().await;
             let mut accounts = auth::Accounts::load(&state.paths.accounts());
             accounts.remove(&uuid);
             let _ = accounts.save(&state.paths.accounts());
@@ -265,11 +355,12 @@ async fn switch_account(state: State<'_, AppState>, uuid: String) -> Result<Prof
         }
         Err(e) => return Err(e),
     };
+    let mut session_guard = state.session.lock().await;
     let p = s.profile.clone();
     let mut accounts = auth::Accounts::load(&state.paths.accounts());
     accounts.upsert_active(p.clone());
     accounts.save(&state.paths.accounts())?;
-    *state.session.lock().await = Some(s);
+    *session_guard = Some(s);
     Ok(p)
 }
 
@@ -277,7 +368,8 @@ async fn switch_account(state: State<'_, AppState>, uuid: String) -> Result<Prof
 /// if any, becomes active; the UI then calls `account` to sign it in.
 #[tauri::command]
 async fn logout(state: State<'_, AppState>) -> Result<()> {
-    let current = state.session.lock().await.take().map(|s| s.profile.uuid);
+    let mut session_guard = state.session.lock().await;
+    let current = session_guard.take().map(|s| s.profile.uuid);
     let mut accounts = auth::Accounts::load(&state.paths.accounts());
     let uuid = current.or_else(|| accounts.active.clone());
     if let Some(u) = &uuid {
@@ -361,9 +453,16 @@ fn get_settings(state: State<'_, AppState>) -> Settings {
 #[tauri::command]
 fn save_settings(state: State<'_, AppState>, settings: Settings) -> Result<()> {
     settings.save(&state.paths.settings())?;
-    // Apply the Discord toggle right away (the game, if running, updates it on exit).
-    if !state.busy.load(Ordering::SeqCst) {
-        state.presence(discord::Presence::Launcher);
+    // Apply the Discord toggle right away, restoring Playing if the game is running.
+    if !settings.discord_presence {
+        state.discord.set(discord::Presence::Clear);
+    } else {
+        let current = state
+            .active_presence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        state.discord.set(current);
     }
     Ok(())
 }
@@ -448,10 +547,13 @@ async fn open_logs_folder(app: AppHandle, state: State<'_, AppState>) -> Result<
 }
 
 /// Background pre-download: install/update everything for the current channel without
-/// starting the game, so the next Play is instant. Skipped (Ok(None)) when busy.
+/// starting the game, so the next Play is instant. Skipped (Ok(None)) when busy or playing.
 #[tauri::command]
 async fn prepare_update(app: AppHandle, state: State<'_, AppState>) -> Result<Option<String>> {
-    if state.busy.swap(true, Ordering::SeqCst) {
+    let Some(_guard) = BusyGuard::acquire(&state.busy) else {
+        return Ok(None);
+    };
+    if state.game_running.load(Ordering::SeqCst) {
         return Ok(None);
     }
     let emitter = app.clone();
@@ -472,7 +574,7 @@ async fn prepare_update(app: AppHandle, state: State<'_, AppState>) -> Result<Op
     )
     .await
     .map(|p| Some(p.pack_version));
-    state.busy.store(false, Ordering::SeqCst);
+    drop(_guard);
     track_result(&state, "predownload_finished", &result, started, channel);
     result
 }
@@ -480,10 +582,13 @@ async fn prepare_update(app: AppHandle, state: State<'_, AppState>) -> Result<Op
 /// Settings → Repair game files: re-verify and fix the install for the current channel.
 #[tauri::command]
 async fn repair(app: AppHandle, state: State<'_, AppState>) -> Result<String> {
-    if state.busy.swap(true, Ordering::SeqCst) {
+    let Some(_guard) = BusyGuard::acquire(&state.busy) else {
         return Err(Error::other(
             "the launcher is busy; try again when it's done",
         ));
+    };
+    if state.game_running.load(Ordering::SeqCst) {
+        return Err(Error::other("close Minecraft before repairing game files"));
     }
     let emitter = app.clone();
     let progress: ProgressFn = Arc::new(move |p: Progress| {
@@ -501,7 +606,7 @@ async fn repair(app: AppHandle, state: State<'_, AppState>) -> Result<String> {
         &progress,
     )
     .await;
-    state.busy.store(false, Ordering::SeqCst);
+    drop(_guard);
     track_result(&state, "repair_finished", &result, repair_started, channel);
     result
 }
@@ -572,8 +677,11 @@ async fn play_offline(
 }
 
 async fn run_pipeline(app: &AppHandle, state: &AppState, session: &Session) -> Result<String> {
-    if state.busy.swap(true, Ordering::SeqCst) {
+    let Some(_guard) = BusyGuard::acquire(&state.busy) else {
         return Err(Error::other("already launching"));
+    };
+    if state.game_running.load(Ordering::SeqCst) {
+        return Err(Error::other("Minecraft is already running"));
     }
     state.link_during_launch.store(false, Ordering::SeqCst);
     let emitter = app.clone();
@@ -598,26 +706,39 @@ async fn run_pipeline(app: &AppHandle, state: &AppState, session: &Session) -> R
         &progress,
     )
     .await;
-    state.busy.store(false, Ordering::SeqCst);
     track_result(state, "play_finished", &result, play_started, channel);
     let mut launched = result?;
+    // Mark the game running before releasing `busy` so there is no gap in between.
+    let game_gen = state.game_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    state.game_running.store(true, Ordering::SeqCst);
     let pack_version = launched.pack_version.clone();
-    // Discord: "Playing Imaginears Club · Pack x" with the server's player count.
+    let playing_started = discord::now_unix();
+    state.presence(discord::Presence::Playing {
+        pack_version: pack_version.clone(),
+        online: None,
+        started: playing_started,
+    });
+    drop(_guard);
+    // Discord: enrich "Playing Imaginears Club · Pack x" with the server's player count.
     {
         let app = app.clone();
         let pack_version = pack_version.clone();
-        let started = discord::now_unix();
         tauri::async_runtime::spawn(async move {
             let state = app.state::<AppState>();
             let online = status::ping(&state.client, config::SERVER_ADDRESS)
                 .await
                 .ok()
                 .map(|s| (s.online, s.max));
-            state.presence(discord::Presence::Playing {
-                pack_version,
-                online,
-                started,
-            });
+            // Only apply if this same game process is still running.
+            if state.game_running.load(Ordering::SeqCst)
+                && state.game_gen.load(Ordering::SeqCst) == game_gen
+            {
+                state.presence(discord::Presence::Playing {
+                    pack_version,
+                    online,
+                    started: playing_started,
+                });
+            }
         });
     }
 
@@ -631,12 +752,16 @@ async fn run_pipeline(app: &AppHandle, state: &AppState, session: &Session) -> R
     let app = app.clone();
     std::thread::spawn(move || {
         let code = launched.child.wait().ok().and_then(|s| s.code());
+        let state = app.state::<AppState>();
+        let is_current = state.game_gen.load(Ordering::SeqCst) == game_gen;
+        if is_current {
+            state.game_running.store(false, Ordering::SeqCst);
+        }
         // Crash = non-zero exit or a crash report written during this run.
         let report = crash::new_crash_report(&game_dir, started);
         if code != Some(0) || report.is_some() {
             let text = crash::collect_log(&game_dir, report.as_deref());
             let info = crash::classify(&text, code, report);
-            let state = app.state::<AppState>();
             if let Ok(mut slot) = state.last_crash_log.lock() {
                 *slot = Some(crash::scrub(&text));
             }
@@ -651,7 +776,7 @@ async fn run_pipeline(app: &AppHandle, state: &AppState, session: &Session) -> R
             );
             let _ = app.emit("game-crashed", info);
         } else {
-            app.state::<AppState>().track(
+            state.track(
                 "game_session",
                 serde_json::json!({
                     "minutes": started.elapsed().map(|d| d.as_secs() / 60).unwrap_or(0),
@@ -659,13 +784,14 @@ async fn run_pipeline(app: &AppHandle, state: &AppState, session: &Session) -> R
                 }),
             );
         }
-        app.state::<AppState>()
-            .presence(discord::Presence::Launcher);
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.show();
-            let _ = w.set_focus();
+        if is_current {
+            state.presence(discord::Presence::Launcher);
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+            let _ = app.emit("game-exited", code);
         }
-        let _ = app.emit("game-exited", code);
     });
     Ok(launched.pack_version)
 }
@@ -705,10 +831,15 @@ pub fn run() {
             app.manage(AppState {
                 usage: monitoring::Usage::new(client.clone()),
                 discord: discord::Discord::start(),
+                active_presence: std::sync::Mutex::new(discord::Presence::Launcher),
                 client,
                 paths: Paths::new(root),
                 session: Mutex::new(None),
                 busy: AtomicBool::new(false),
+                game_running: AtomicBool::new(false),
+                game_gen: AtomicU64::new(0),
+                allowlist_cache: Mutex::new(None),
+                login: std::sync::Mutex::new(LoginState::default()),
                 pending_update: Mutex::new(None),
                 last_crash_log: std::sync::Mutex::new(None),
                 pending_link: std::sync::Mutex::new(None),
@@ -769,6 +900,7 @@ fn handlers() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         app_info,
         account,
         login_start,
+        login_cancel,
         login_finish,
         logout,
         accounts,
@@ -803,6 +935,7 @@ fn handlers() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         app_info,
         account,
         login_start,
+        login_cancel,
         login_finish,
         logout,
         accounts,
@@ -828,4 +961,24 @@ fn handlers() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         link_prompt,
         link_confirm
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_busy_guard_does_not_clear_flag() {
+        let busy = AtomicBool::new(false);
+        let first = BusyGuard::acquire(&busy).expect("first acquire succeeds");
+        assert!(busy.load(Ordering::SeqCst));
+        assert!(BusyGuard::acquire(&busy).is_none());
+        assert!(
+            busy.load(Ordering::SeqCst),
+            "rejected acquire must not clear the flag"
+        );
+        drop(first);
+        assert!(!busy.load(Ordering::SeqCst));
+        assert!(BusyGuard::acquire(&busy).is_some());
+    }
 }

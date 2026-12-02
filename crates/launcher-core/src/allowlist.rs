@@ -71,6 +71,10 @@ impl Allowlist {
             .iter()
             .any(|m| normalize_uuid(&m.uuid) == want && m.expires_at.is_none_or(|exp| now < exp))
     }
+
+    pub fn allows_now(&self, uuid: &str) -> bool {
+        self.allows(uuid, now())
+    }
 }
 
 fn b64(s: &str) -> Result<String> {
@@ -134,9 +138,9 @@ async fn fetch(client: &reqwest::Client) -> Result<Option<(Vec<u8>, String)>> {
     Ok(Some((bytes, sig)))
 }
 
-/// The current allowlist: a fresh verified download when possible (cached for next
-/// time), otherwise the last verified one. `None` if neither exists.
-pub async fn current(client: &reqwest::Client, paths: &Paths) -> Option<Allowlist> {
+/// Fetch the current allowlist and report whether it came from a fresh verified network
+/// download (`true`) rather than the offline disk fallback (`false`).
+pub async fn fetch_current(client: &reqwest::Client, paths: &Paths) -> (Option<Allowlist>, bool) {
     let cached = load_cached(paths);
     let fresh = match fetch(client).await {
         Ok(Some((bytes, sig))) => match verify(&bytes, &sig, ALLOWLIST_PUBKEY) {
@@ -154,7 +158,7 @@ pub async fn current(client: &reqwest::Client, paths: &Paths) -> Option<Allowlis
     };
     match (fresh, cached) {
         // Never step back to an older list than one already seen.
-        (Some((list, _, _)), Some(c)) if list.issued_at < c.issued_at => Some(c),
+        (Some((list, _, _)), Some(c)) if list.issued_at < c.issued_at => (Some(c), false),
         (Some((list, bytes, sig)), _) => {
             let (json, sigp) = cache_paths(paths);
             if let Some(dir) = json.parent() {
@@ -162,10 +166,16 @@ pub async fn current(client: &reqwest::Client, paths: &Paths) -> Option<Allowlis
             }
             let _ = std::fs::write(json, &bytes);
             let _ = std::fs::write(sigp, sig);
-            Some(list)
+            (Some(list), true)
         }
-        (None, c) => c,
+        (None, c) => (c, false),
     }
+}
+
+/// The current allowlist: a fresh verified download when possible (cached for next
+/// time), otherwise the last verified one. `None` if neither exists.
+pub async fn current(client: &reqwest::Client, paths: &Paths) -> Option<Allowlist> {
+    fetch_current(client, paths).await.0
 }
 
 /// Whether `uuid` (the signed-in account) may use the Alpha channel right now.

@@ -181,9 +181,7 @@ impl Lock {
 
     fn save(&self, instance: &Path) -> Result<()> {
         let p = instance.join(LOCK_FILE);
-        std::fs::create_dir_all(p.parent().expect("lock has parent"))?;
-        std::fs::write(p, serde_json::to_vec_pretty(self)?)?;
-        Ok(())
+        crate::paths::write_atomic(&p, &serde_json::to_vec_pretty(self)?)
     }
 }
 
