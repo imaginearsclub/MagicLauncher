@@ -79,7 +79,8 @@ pub(crate) fn unique_part_path(path: &Path) -> PathBuf {
 /// never collide on the same staging file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> crate::Result<()> {
     use std::io::Write;
-    if let Some(dir) = path.parent() {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = unique_part_path(path);
@@ -101,7 +102,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> crate::Result<()> {
         return Err(e.into());
     }
     #[cfg(unix)]
-    if let Some(dir) = path.parent() {
+    {
+        let dir = parent.unwrap_or_else(|| Path::new("."));
         std::fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
@@ -175,37 +177,86 @@ mod tests {
 
     #[test]
     fn write_atomic_concurrent_writers_never_collide_or_expose_partial_data() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("state.json");
         let payload_a = "A".repeat(4096);
         let payload_b = "B".repeat(4096);
         write_atomic(&target, payload_a.as_bytes()).unwrap();
+        let writes_ok = AtomicUsize::new(0);
+        let reads_ok = AtomicUsize::new(0);
 
         std::thread::scope(|s| {
             let t1 = target.clone();
             let a = payload_a.clone();
+            let w1 = &writes_ok;
             s.spawn(move || {
                 for _ in 0..25 {
-                    let _ = write_atomic(&t1, a.as_bytes());
+                    match write_atomic(&t1, a.as_bytes()) {
+                        Ok(()) => {
+                            w1.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            // On Windows, renaming over a file held open by a concurrent reader
+                            // can transiently fail with PermissionDenied; staging collisions
+                            // (NotFound) and Unix failures must never happen.
+                            assert!(
+                                cfg!(windows)
+                                    && matches!(
+                                        &e,
+                                        crate::Error::Io(io)
+                                            if io.kind() == std::io::ErrorKind::PermissionDenied
+                                    ),
+                                "unexpected write_atomic error: {e}"
+                            );
+                        }
+                    }
                 }
             });
             let t2 = target.clone();
             let b = payload_b.clone();
+            let w2 = &writes_ok;
             s.spawn(move || {
                 for _ in 0..25 {
-                    let _ = write_atomic(&t2, b.as_bytes());
+                    match write_atomic(&t2, b.as_bytes()) {
+                        Ok(()) => {
+                            w2.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            assert!(
+                                cfg!(windows)
+                                    && matches!(
+                                        &e,
+                                        crate::Error::Io(io)
+                                            if io.kind() == std::io::ErrorKind::PermissionDenied
+                                    ),
+                                "unexpected write_atomic error: {e}"
+                            );
+                        }
+                    }
                 }
             });
             for _ in 0..50 {
-                if let Ok(got) = std::fs::read_to_string(&target) {
-                    assert!(
-                        got == payload_a || got == payload_b,
-                        "reader observed partial contents (len {})",
-                        got.len()
-                    );
+                match std::fs::read_to_string(&target) {
+                    Ok(got) => {
+                        reads_ok.fetch_add(1, Ordering::Relaxed);
+                        assert!(
+                            got == payload_a || got == payload_b,
+                            "reader observed partial contents (len {})",
+                            got.len()
+                        );
+                    }
+                    Err(e) => {
+                        assert!(
+                            cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied,
+                            "unexpected read error: {e}"
+                        );
+                    }
                 }
             }
         });
+        assert!(writes_ok.load(Ordering::Relaxed) > 0);
+        assert!(reads_ok.load(Ordering::Relaxed) > 0);
         let remaining: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

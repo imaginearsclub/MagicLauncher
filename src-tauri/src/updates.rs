@@ -67,15 +67,17 @@ async fn current_allowlist(state: &AppState) -> Option<allowlist::Allowlist> {
             return Some(list.clone());
         }
     }
-    let fresh = allowlist::current(&state.client, &state.paths).await;
-    // Only cache a verified list; failed/missing lookups retry on the next check so a
-    // recovered endpoint or newly published list takes effect immediately.
-    if let Some(list) = &fresh {
-        *cache = Some((std::time::Instant::now(), list.clone()));
+    let (list, fresh) = allowlist::fetch_current(&state.client, &state.paths).await;
+    // Only cache a fresh verified network fetch; disk fallbacks and failed lookups stay
+    // retryable on the next check so a recovered endpoint takes effect immediately.
+    if fresh {
+        if let Some(l) = &list {
+            *cache = Some((std::time::Instant::now(), l.clone()));
+        }
     } else {
         *cache = None;
     }
-    fresh
+    list
 }
 
 pub async fn status(state: &AppState) -> ChannelStatus {
