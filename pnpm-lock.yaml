@@ -934,8 +934,8 @@ packages:
     resolution: {integrity: sha512-afP4W205ONCuMoPBqcR6PSXnzX35KTcJygfJfcp+QY+uwm3p20p1YczWXhlICIzGMCxYBQcySEcOgsJcrkyobg==}
     engines: {node: '>=16'}
 
-  glob@14.0.6:
-    resolution: {integrity: sha512-OwXjVP2svY5EyLY75Vek96C8qK43gqrt4xsZ+qSILdnaEiJPXkd62mcfUSNx/TQErQRdu5uM5kF67sfONragKw==}
+  glob@14.0.9:
+    resolution: {integrity: sha512-b/6Wnp44YaDWEjgsUduPeOq2X/1/ZvhRpSOwKI5+QpCtLKGpCydMXuQDcmiqFOVosTOoI+g7vXwZrmpz9bU9Lw==}
     engines: {node: 18 || 20 || >=22}
 
   grapheme-splitter@1.0.4:
@@ -1774,7 +1774,7 @@ snapshots:
       '@wdio/types': 10.2.0
       '@wdio/utils': 10.2.0(supports-color@7.2.0)
       deepmerge-ts: 8.0.2
-      glob: 14.0.6
+      glob: 14.0.9
       import-meta-resolve: 4.2.0
       jiti: 2.7.0
     transitivePeerDependencies:
@@ -2100,7 +2100,7 @@ snapshots:
 
   get-port@7.2.0: {}
 
-  glob@14.0.6:
+  glob@14.0.9:
     dependencies:
       minimatch: 11.0.9
       minipass: 7.1.3
